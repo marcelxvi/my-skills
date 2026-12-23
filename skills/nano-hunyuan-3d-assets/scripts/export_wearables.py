@@ -1,4 +1,7 @@
 """Export fitted meshes from the stage directory passed after Blender --."""
+from pathlib import Path
+import sys
+
 import bpy
 import numpy as np
 

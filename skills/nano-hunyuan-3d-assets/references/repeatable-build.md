@@ -5,8 +5,8 @@ Run commands from the project root. Resolve the skill folder from where your age
 ```powershell
 $species = 'raccoon'
 $work = "target/species_v10/$species"
-uv run --no-project --with numpy --with scipy --with pillow python "$skill/scripts/reconstruct.py" $species --prepare-only
-uv run --no-project --with numpy --with scipy --with pillow python "$skill/scripts/reconstruct.py" $species
+uv run --python 3.12 --no-project --with numpy --with scipy --with pillow python "$skill/scripts/reconstruct.py" $species --prepare-only
+uv run --python 3.12 --no-project --with numpy --with scipy --with pillow python "$skill/scripts/reconstruct.py" $species
 $meshes = (Get-ChildItem "$work/raw/$species-*.glb").FullName
 & $blender --background --factory-startup --python-exit-code 1 --python "$skill/scripts/render_review.py" -- "$work/diag" @meshes
 ```
@@ -39,7 +39,7 @@ Pass `--work`, `--project`, `--frame` or `--spec` after the profile and seed whe
 
 For general organic props, `scripts/colab_generate.py --manifest <jobs.json>` accepts `input`, `output` and optional `left`, `right`, `back`, `steps`, `octree`, `seed` and `no_rembg`. The accelerator fallback uses the same order. `--paint` builds CUDA extensions and evaluates Hunyuan Paint. Save the original shape before a painted comparison. Single-image Paint may make attractive front details while flattening the rear fur or changing markings. Use the reviewed source-view projection where it matches more closely. The generic `prepare_and_texture.py` handles separate prop cleanup and export.
 
-For fitted wearables, pass the reference-pair manifest and staging directory to `fit_wearables.py <manifest> <stage> --prepare`. Each job has `name`, `input`, `back` and `output`. Run the generated `<stage>/jobs.json` through the general Colab runner. Then run `fit_wearables.py <manifest> <stage> --profile <wearable-style.py>` with Pillow, NumPy, SciPy, trimesh, scikit-image and fast-simplification available. The project profile supplies triangle `budgets`, `repair(name, mesh)`, `back_faces(name, mesh)` and `fit(name, mesh, project)`. The fit hook returns mesh, UVs, roughness and metallic. Export with Blender using `--python "$skill/scripts/export_wearables.py" -- <stage>`.
+For fitted wearables, pass the reference-pair manifest and staging directory to `fit_wearables.py <manifest> <stage> --prepare`. Each job has `name`, `input`, `back` and `output`. Run the generated `<stage>/jobs.json` through the general Colab runner. Then run `fit_wearables.py <manifest> <stage> --profile <wearable-style.py>` with Python 3.12, Pillow, NumPy, SciPy, trimesh, scikit-image and fast-simplification available. Use a Python version with wheels for these packages. The project profile supplies triangle `budgets`, `repair(name, mesh)`, `back_faces(name, mesh)` and `fit(name, mesh, project)`. The fit hook returns mesh, UVs, roughness and metallic. Export with Blender using `--python "$skill/scripts/export_wearables.py" -- <stage>`.
 
 ## Review
 

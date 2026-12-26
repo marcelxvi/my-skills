@@ -2,22 +2,31 @@
 """Analyze local Antigravity App and agy CLI token usage, caching, and quota burn.
 
 Reads local Antigravity data under ~/.gemini/antigravity and ~/.gemini/antigravity-cli
-using Python standard library only. Optionally queries `agy usage --json` when --quota
-is specified.
+using Python standard library only.
+
+Modes:
+  - Non-interactive CLI mode (for scripts, pipes, and skill agents): pass any filter
+    or output flag (e.g. --days 7, --all, --period weekly, --json, --no-tui), or run
+    when stdin/stdout is not a TTY.
+  - Interactive TUI mode (for human exploration): run with no arguments in a terminal,
+    or pass --tui / -i.
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import dataclasses
 import datetime as dt
 import json
 import os
 import pathlib
+import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+import urllib.parse
 from collections import defaultdict
 from typing import Any
 
@@ -63,6 +72,23 @@ SLUG_DISPLAY_MAP: dict[str, str] = {
     "gemini-pro-orchestrator-neon": "Orchestrator (Neon)",
 }
 
+PERIOD_PRESETS: list[tuple[str, str, int | None]] = [
+    ("today", "Today (24h)", 1),
+    ("weekly", "Weekly (7d)", 7),
+    ("monthly", "Monthly (30d)", 30),
+    ("yearly", "Yearly (365d)", 365),
+    ("all", "All time", None),
+]
+PERIOD_DAYS_MAP: dict[str, tuple[str, int | None]] = {
+    k: (label, days) for k, label, days in PERIOD_PRESETS
+}
+
+ANSI_RE = re.compile(r"\033\[[0-9;]*[A-Za-z]")
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
+
 
 def get_pricing(model_name: str) -> tuple[float, float, float, float]:
     lower = model_name.lower()
@@ -83,6 +109,28 @@ def normalize_model_name(raw_name: str) -> str:
     if key in SLUG_DISPLAY_MAP:
         return SLUG_DISPLAY_MAP[key]
     return key
+
+
+def normalize_project_name(uris: list[str], project_id: str) -> str:
+    """Turn a workspace URI or project_id into a compact, readable project label."""
+    if uris:
+        raw = urllib.parse.unquote(uris[0]).rstrip("/\\")
+        if raw.startswith("file:///"):
+            raw = raw[8:]
+        elif raw.startswith("file://"):
+            raw = raw[7:]
+        parts = [p for p in re.split(r"[/\\]+", raw) if p]
+        if parts:
+            name = parts[-1]
+            home_name = pathlib.Path.home().name
+            if name.lower() == home_name.lower():
+                return f"~ ({name})"
+            return name
+    if project_id:
+        if project_id == "default-cli-project":
+            return "(CLI default)"
+        return project_id[:16]
+    return "(unassigned)"
 
 
 # ---------------------------------------------------------------------------
@@ -243,15 +291,12 @@ def parse_timestamp(ts_str: str | None) -> dt.datetime | None:
     s = ts_str.strip()
     if not s or s.startswith("0001-01-01"):
         return None
-    # Normalize trailing Z and fractional seconds > 6 digits (nanoseconds from Go)
     if s.endswith("Z"):
         s = s[:-1] + "+00:00"
     if " " in s and "T" not in s:
         s = s.replace(" ", "T", 1)
-    # Truncate sub-microsecond digits if present
     dot_idx = s.find(".")
     if dot_idx != -1:
-        # Find timezone offset start (+ or - after dot)
         tz_idx = len(s)
         for sign in ("+", "-"):
             idx = s.find(sign, dot_idx)
@@ -277,6 +322,9 @@ class CallRecord:
     source: str  # "app" or "agy"
     session_id: str
     model: str
+    project: str
+    session_title: str
+    has_transcript: bool
     timestamp: dt.datetime | None
     input_tokens: int
     cache_read_tokens: int
@@ -328,7 +376,6 @@ class BucketStats:
         self.est_cost_cache_read += (rec.cache_read_tokens / m) * cr_rate
         self.est_cost_cache_write += (rec.cache_write_tokens / m) * cw_rate
         self.est_cost_output += (rec.output_tokens / m) * out_rate
-        # Without caching, all cache_read + cache_write + input_tokens would be billed at base input rate
         total_prompt = rec.input_tokens + rec.cache_read_tokens + rec.cache_write_tokens
         self.est_cost_no_cache += (total_prompt / m) * in_rate + (rec.output_tokens / m) * out_rate
 
@@ -391,11 +438,35 @@ class BucketStats:
         }
 
 
+@dataclasses.dataclass
+class SessionInfo:
+    key: str
+    session_id: str
+    source: str
+    project: str
+    title: str
+    last_ts: dt.datetime | None = None
+    stats: BucketStats = dataclasses.field(default_factory=BucketStats)
+
+
+@dataclasses.dataclass
+class AggregatedView:
+    overall: BucketStats
+    by_source: dict[str, BucketStats]
+    by_model: dict[str, BucketStats]
+    by_project: dict[str, BucketStats]
+    by_day: dict[str, BucketStats]
+    by_session: dict[str, SessionInfo]
+    project_count: int
+    transcript_count: int
+    insights: list[dict[str, str]]
+
+
 # ---------------------------------------------------------------------------
 # Log discovery & loading
 # ---------------------------------------------------------------------------
 def load_summaries(root: pathlib.Path) -> dict[str, dict[str, Any]]:
-    """Read conversation_summaries.db for project URIs and fallback timestamps."""
+    """Read conversation_summaries.db for project URIs, titles, and fallback timestamps."""
     db_path = root / "conversation_summaries.db"
     result: dict[str, dict[str, Any]] = {}
     if not db_path.exists():
@@ -408,20 +479,18 @@ def load_summaries(root: pathlib.Path) -> dict[str, dict[str, Any]]:
             "FROM conversation_summaries"
         ).fetchall()
         for cid, lmt, uris_raw, proj_id, title in rows:
-            projects: list[str] = []
+            uris: list[str] = []
             if uris_raw:
                 try:
                     parsed = json.loads(uris_raw)
                     if isinstance(parsed, list):
-                        projects = [str(u) for u in parsed if u]
+                        uris = [str(u) for u in parsed if u]
                 except json.JSONDecodeError:
                     pass
-            if not projects and proj_id:
-                projects = [str(proj_id)]
             result[cid] = {
                 "last_modified": parse_timestamp(lmt),
-                "projects": projects,
-                "title": title or "",
+                "project": normalize_project_name(uris, str(proj_id or "")),
+                "title": (title or "").strip(),
             }
         con.close()
     except sqlite3.Error:
@@ -483,24 +552,13 @@ def load_conversation_db_calls(db_path: pathlib.Path) -> list[dict[str, Any]]:
     return calls
 
 
-def collect_records(
-    gemini_dir: pathlib.Path,
-    source_filter: str,
-    since_dt: dt.datetime | None,
-) -> tuple[list[CallRecord], set[str], int]:
-    """Collect CallRecords across selected sources and time window.
-
-    Returns: (records, distinct_projects, transcript_count_in_window)
-    """
-    source_roots: list[tuple[str, pathlib.Path]] = []
-    if source_filter in ("all", "app"):
-        source_roots.append(("app", gemini_dir / "antigravity"))
-    if source_filter in ("all", "agy"):
-        source_roots.append(("agy", gemini_dir / "antigravity-cli"))
-
+def load_all_records(gemini_dir: pathlib.Path) -> list[CallRecord]:
+    """Load all local Antigravity App and agy CLI CallRecords into memory once."""
+    source_roots = [
+        ("app", gemini_dir / "antigravity"),
+        ("agy", gemini_dir / "antigravity-cli"),
+    ]
     records: list[CallRecord] = []
-    projects: set[str] = set()
-    transcripts_used: set[str] = set()
 
     for source_key, root in source_roots:
         if not root.exists():
@@ -526,6 +584,8 @@ def collect_records(
             db_path = db_map.get(cid)
             tp_path = transcript_map.get(cid)
             summary = summaries.get(cid, {})
+            project = summary.get("project") or "(unassigned)"
+            title = summary.get("title") or cid[:12]
             fallback_ts = summary.get("last_modified")
             if fallback_ts is None:
                 ref_path = db_path or tp_path
@@ -539,6 +599,7 @@ def collect_records(
 
             tp_calls = load_transcript_calls(tp_path) if tp_path else []
             db_calls = load_conversation_db_calls(db_path) if db_path else []
+            has_tp = tp_path is not None
 
             session_calls: list[CallRecord] = []
             if db_calls:
@@ -548,7 +609,6 @@ def collect_records(
                         if i < len(tp_calls) and tp_calls[i]["timestamp"]
                         else fallback_ts
                     )
-                    # Preserve explicit cache_write_tokens from transcript if db didn't have it
                     cw = dc["cache_write_tokens"]
                     if cw == 0 and i < len(tp_calls):
                         cw = tp_calls[i]["cache_write_tokens"]
@@ -557,6 +617,9 @@ def collect_records(
                             source=source_key,
                             session_id=cid,
                             model=dc["model"],
+                            project=project,
+                            session_title=title,
+                            has_transcript=has_tp,
                             timestamp=ts,
                             input_tokens=dc["input_tokens"],
                             cache_read_tokens=dc["cache_read_tokens"],
@@ -572,6 +635,9 @@ def collect_records(
                             source=source_key,
                             session_id=cid,
                             model=tc["model"],
+                            project=project,
+                            session_title=title,
+                            has_transcript=has_tp,
                             timestamp=tc["timestamp"] or fallback_ts,
                             input_tokens=tc["input_tokens"],
                             cache_read_tokens=tc["cache_read_tokens"],
@@ -582,29 +648,92 @@ def collect_records(
                     )
 
             # Classify cold calls & mid-session cache resets within the full session
-            # before applying time filter so reset detection stays accurate.
             for idx, rec in enumerate(session_calls):
                 if rec.cache_read_tokens == 0 and rec.input_tokens > 0:
                     rec.is_cold_call = True
                     if idx > 0:
                         rec.is_mid_session_reset = True
 
-            # Apply time window filter
-            matched_any = False
-            for rec in session_calls:
-                if since_dt is not None:
-                    if rec.timestamp is None or rec.timestamp < since_dt:
-                        continue
-                records.append(rec)
-                matched_any = True
+            records.extend(session_calls)
 
-            if matched_any:
-                if tp_path is not None:
-                    transcripts_used.add(f"{source_key}:{cid}")
-                for proj in summary.get("projects", []):
-                    projects.add(proj)
+    return records
 
-    return records, projects, len(transcripts_used)
+
+def aggregate_records(
+    all_records: list[CallRecord],
+    source_filter: str = "all",
+    since_dt: dt.datetime | None = None,
+    model_filter: str | None = None,
+    project_filter: str | None = None,
+) -> AggregatedView:
+    """Filter records in memory and compute all grouped breakdowns."""
+    overall = BucketStats()
+    by_source: dict[str, BucketStats] = defaultdict(BucketStats)
+    by_model: dict[str, BucketStats] = defaultdict(BucketStats)
+    by_project: dict[str, BucketStats] = defaultdict(BucketStats)
+    by_day: dict[str, BucketStats] = defaultdict(BucketStats)
+    by_session: dict[str, SessionInfo] = {}
+    transcripts_used: set[str] = set()
+
+    model_q = model_filter.lower() if model_filter else None
+    project_q = project_filter.lower() if project_filter else None
+
+    for rec in all_records:
+        if source_filter != "all" and rec.source != source_filter:
+            continue
+        if since_dt is not None:
+            if rec.timestamp is None or rec.timestamp < since_dt:
+                continue
+        if model_q and model_q not in rec.model.lower():
+            continue
+        if project_q and project_q not in rec.project.lower():
+            continue
+
+        overall.add(rec)
+        by_source[rec.source].add(rec)
+        by_model[rec.model].add(rec)
+        by_project[rec.project].add(rec)
+
+        day_key = (
+            rec.timestamp.astimezone().strftime("%Y-%m-%d")
+            if rec.timestamp is not None
+            else "unknown"
+        )
+        by_day[day_key].add(rec)
+
+        skey = f"{rec.source}:{rec.session_id}"
+        if skey not in by_session:
+            by_session[skey] = SessionInfo(
+                key=skey,
+                session_id=rec.session_id,
+                source=rec.source,
+                project=rec.project,
+                title=rec.session_title,
+                last_ts=rec.timestamp,
+            )
+        sinfo = by_session[skey]
+        sinfo.stats.add(rec)
+        if rec.timestamp is not None and (sinfo.last_ts is None or rec.timestamp > sinfo.last_ts):
+            sinfo.last_ts = rec.timestamp
+
+        if rec.has_transcript:
+            transcripts_used.add(skey)
+
+    real_projects = {p for p in by_project.keys() if p != "(unassigned)"}
+    project_count = len(real_projects) if real_projects else len(by_project)
+    insights = build_burn_insights(overall, by_model)
+
+    return AggregatedView(
+        overall=overall,
+        by_source=by_source,
+        by_model=by_model,
+        by_project=by_project,
+        by_day=by_day,
+        by_session=by_session,
+        project_count=project_count,
+        transcript_count=len(transcripts_used),
+        insights=insights,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -632,7 +761,6 @@ def fetch_live_quota() -> dict[str, Any] | None:
             )
             if proc.returncode != 0 or not proc.stdout.strip():
                 continue
-            # Find JSON object in stdout (handles shells/profiles that print banners)
             raw = proc.stdout.strip()
             start = raw.find("{")
             if start == -1:
@@ -650,7 +778,7 @@ def fetch_live_quota() -> dict[str, Any] | None:
 
 
 # ---------------------------------------------------------------------------
-# Formatting & rendering
+# Formatting & insights
 # ---------------------------------------------------------------------------
 class Ansi:
     def __init__(self, enabled: bool) -> None:
@@ -664,6 +792,9 @@ class Ansi:
 
     def dim(self, s: str) -> str:
         return self._w("2", s)
+
+    def reverse(self, s: str) -> str:
+        return self._w("7", s)
 
     def cyan(self, s: str) -> str:
         return self._w("36", s)
@@ -685,6 +816,9 @@ class Ansi:
 
     def bold_red(self, s: str) -> str:
         return self._w("1;31", s)
+
+    def bg_cyan(self, s: str) -> str:
+        return self._w("1;30;46", s)
 
 
 def fmt_compact(n: int) -> str:
@@ -720,6 +854,13 @@ def render_bar(pct: float, width: int, c: Ansi) -> str:
     return color_fn("█" * filled) + c.dim("░" * empty)
 
 
+def render_volume_bar(val: float, max_val: float, width: int, c: Ansi) -> str:
+    if max_val <= 0 or val <= 0:
+        return c.dim("░" * width)
+    filled = max(1, int(round(min(1.0, val / max_val) * width)))
+    return c.cyan("█" * filled) + c.dim("░" * (width - filled))
+
+
 def build_burn_insights(
     overall: BucketStats,
     by_model: dict[str, BucketStats],
@@ -727,7 +868,7 @@ def build_burn_insights(
     """Identify where cache-write volume, cold resets, or low hit rates drive quota burn."""
     insights: list[dict[str, str]] = []
 
-    # 1. Models with low cache hit rate (< 70%) and meaningful volume (>= 5 calls or >= 50K prompt tokens)
+    # 1. Models with low cache hit rate (< 70%) and meaningful volume
     for model, st in sorted(by_model.items(), key=lambda kv: kv[1].est_cost_total, reverse=True):
         if st.calls >= 5 or st.total_prompt_tokens >= 50_000:
             if st.cache_hit_rate < 70.0:
@@ -744,7 +885,7 @@ def build_burn_insights(
                     }
                 )
 
-    # 2. Top 3 models with high mid-session cache reset volume (e.g., model switches or TTL expiry)
+    # 2. Top 3 models with high mid-session cache reset volume
     reset_warnings = 0
     for model, st in sorted(
         by_model.items(), key=lambda kv: kv[1].mid_session_reset_tokens, reverse=True
@@ -765,7 +906,7 @@ def build_burn_insights(
             if reset_warnings >= 3:
                 break
 
-    # 3. Explicit cache-write overhead if logged, or Claude cold-write warning
+    # 3. Explicit cache-write overhead if logged, or Claude cold-write note
     for model, st in sorted(by_model.items(), key=lambda kv: kv[1].cache_write_tokens, reverse=True):
         if st.cache_write_tokens > 0:
             cw_share = st.cache_write_tokens / max(1, st.total_prompt_tokens) * 100.0
@@ -793,7 +934,7 @@ def build_burn_insights(
                 }
             )
 
-    # 4. Top cost driver summary if overall is healthy
+    # 4. Top cost driver summary
     if overall.calls > 0 and by_model:
         top_model, top_st = max(by_model.items(), key=lambda kv: kv[1].est_cost_total)
         share = (
@@ -815,49 +956,27 @@ def build_burn_insights(
     return insights
 
 
-def render_report(
-    overall: BucketStats,
-    by_source: dict[str, BucketStats],
-    by_model: dict[str, BucketStats],
-    project_count: int,
-    transcript_count: int,
-    window_label: str,
-    source_label: str,
-    insights: list[dict[str, str]],
-    live_quota: dict[str, Any] | None,
+# ---------------------------------------------------------------------------
+# Non-interactive CLI report renderer (preserved for skill agents & scripts)
+# ---------------------------------------------------------------------------
+def render_token_summary_block(
+    view: AggregatedView,
     c: Ansi,
-) -> str:
+) -> list[str]:
+    overall = view.overall
     lines: list[str] = []
-    width = 76
-
-    # Boxed header (modeled after screenshot)
-    title_text = "◆ ANTIGRAVITY TOKEN ANALYTICS"
-    meta_text = f"[{window_label} | {source_label}]"
-    pad = max(1, width - 4 - len(title_text) - len(meta_text))
-    lines.append(c.cyan("╭" + "─" * (width - 2) + "╮"))
-    lines.append(
-        c.cyan("│ ")
-        + c.bold(title_text)
-        + " " * pad
-        + c.dim(meta_text)
-        + c.cyan(" │")
-    )
-    lines.append(c.cyan("╰" + "─" * (width - 2) + "╯"))
-
-    # Top-level counts
     lines.append(
         f"  Sessions: {c.bold(f'{len(overall.sessions):,}')}   "
-        f"Projects: {c.bold(f'{project_count:,}')}   "
+        f"Projects: {c.bold(f'{view.project_count:,}')}   "
         f"LLM Calls: {c.bold(f'{overall.calls:,}')}   "
-        f"Transcripts: {c.bold(f'{transcript_count:,}')}"
+        f"Transcripts: {c.bold(f'{view.transcript_count:,}')}"
     )
     lines.append("")
 
     if overall.calls == 0:
         lines.append("  No LLM calls found for the selected filters.")
-        return "\n".join(lines)
+        return lines
 
-    # Token tree breakdown (explicitly separating cache read vs cache write)
     cw_note = (
         f"Est. API: {fmt_usd(overall.est_cost_cache_write)}"
         if overall.cache_write_tokens > 0
@@ -902,7 +1021,6 @@ def render_report(
     )
     lines.append("")
 
-    # Cache Hit Rate bar + API Cost Equiv.
     rating, rating_color = hit_rate_rating(overall.cache_hit_rate)
     rate_fn = getattr(c, rating_color)
     bar = render_bar(overall.cache_hit_rate, 22, c)
@@ -916,6 +1034,39 @@ def render_report(
         f"{c.dim(f'(without cache: {fmt_usd(overall.est_cost_no_cache)} -> saved ')}"
         f"{c.green(fmt_usd(overall.est_cost_saved))}{c.dim(')')}"
     )
+    return lines
+
+
+def render_report(
+    view: AggregatedView,
+    window_label: str,
+    source_label: str,
+    model_filter: str | None,
+    project_filter: str | None,
+    live_quota: dict[str, Any] | None,
+    c: Ansi,
+) -> str:
+    lines: list[str] = []
+    width = 76
+
+    meta_parts = [window_label, source_label]
+    if model_filter:
+        meta_parts.append(f"model:{model_filter}")
+    if project_filter:
+        meta_parts.append(f"proj:{project_filter}")
+    title_text = "◆ ANTIGRAVITY TOKEN ANALYTICS"
+    meta_text = f"[{' | '.join(meta_parts)}]"
+    box_w = max(width, len(title_text) + len(meta_text) + 6)
+    pad = max(1, box_w - 4 - len(title_text) - len(meta_text))
+    lines.append(c.cyan("╭" + "─" * (box_w - 2) + "╮"))
+    lines.append(
+        c.cyan("│ ") + c.bold(title_text) + " " * pad + c.dim(meta_text) + c.cyan(" │")
+    )
+    lines.append(c.cyan("╰" + "─" * (box_w - 2) + "╯"))
+
+    lines.extend(render_token_summary_block(view, c))
+    if view.overall.calls == 0:
+        return "\n".join(lines)
     lines.append("")
 
     # Source breakdown table
@@ -929,7 +1080,7 @@ def render_report(
     )
     lines.append(c.dim("  " + "─" * 89))
     for skey in ("app", "agy"):
-        st = by_source.get(skey)
+        st = view.by_source.get(skey)
         if not st or st.calls == 0:
             continue
         cw_val = st.cache_write_tokens if st.cache_write_tokens > 0 else st.cold_fill_tokens
@@ -953,7 +1104,9 @@ def render_report(
         )
     )
     lines.append(c.dim("  " + "─" * 96))
-    for model, st in sorted(by_model.items(), key=lambda kv: kv[1].est_cost_total, reverse=True):
+    for model, st in sorted(
+        view.by_model.items(), key=lambda kv: kv[1].est_cost_total, reverse=True
+    ):
         m_disp = model if len(model) <= 30 else model[:27] + "..."
         cw_val = st.cache_write_tokens if st.cache_write_tokens > 0 else st.cold_fill_tokens
         cw_tag = fmt_compact(cw_val) + ("" if st.cache_write_tokens > 0 else "*")
@@ -964,17 +1117,19 @@ def render_report(
             f"{fmt_compact(st.cache_read_tokens):>10} {cw_tag:>10} "
             f"{fmt_compact(st.output_tokens):>9} {hit_str} {fmt_usd(st.est_cost_total):>9}"
         )
-    if overall.cache_write_tokens == 0:
+    if view.overall.cache_write_tokens == 0:
         lines.append(
-            c.dim("  * Cold/CW shows cold-cache fill tokens (calls with cache_read=0); "
-                  "Antigravity does not log cache_write_tokens separately.")
+            c.dim(
+                "  * Cold/CW shows cold-cache fill tokens (calls with cache_read=0); "
+                "Antigravity does not log cache_write_tokens separately."
+            )
         )
     lines.append("")
 
     # Cache & Quota Burn Insights
-    if insights:
+    if view.insights:
         lines.append(c.bold("  CACHE & QUOTA BURN INSIGHTS"))
-        for item in insights:
+        for item in view.insights:
             sev = item["severity"]
             if sev == "HIGH":
                 badge = c.bold_red("[HIGH]")
@@ -1003,13 +1158,565 @@ def render_report(
 
 
 # ---------------------------------------------------------------------------
+# Interactive TUI (pure stdlib: Windows msvcrt + VT mode, POSIX termios/tty)
+# ---------------------------------------------------------------------------
+TUI_TABS = ["Overview", "Models", "Projects", "Daily Trend", "Sessions"]
+SORT_MODES = [
+    ("cost", "Est. API"),
+    ("tokens", "Total Tokens"),
+    ("hit_asc", "Lowest Hit%"),
+    ("resets", "Cold Resets"),
+    ("calls", "Calls"),
+]
+SOURCE_CYCLE = [("all", "App + agy"), ("app", "Antigravity App"), ("agy", "agy CLI")]
+
+
+def _enable_windows_vt() -> None:
+    if os.name != "nt":
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_ulong()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    except Exception:
+        pass
+
+
+def _read_key() -> str:
+    """Read a single keypress cross-platform, returning normalized key names."""
+    if os.name == "nt":
+        import msvcrt
+
+        ch = msvcrt.getwch()
+        if ch in ("\x00", "\xe0"):
+            ext = msvcrt.getwch()
+            return {"H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT"}.get(ext, "")
+        if ch == "\r":
+            return "ENTER"
+        if ch == "\t":
+            return "TAB"
+        if ch == "\x1b":
+            return "ESC"
+        if ch == "\x03":
+            return "CTRL_C"
+        return ch.lower()
+
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        ch = sys.stdin.read(1)
+        if ch == "\x1b":
+            # Check for escape sequence (arrow keys / shift-tab)
+            import select
+
+            if select.select([sys.stdin], [], [], 0.03)[0]:
+                seq = sys.stdin.read(1)
+                if seq == "[" and select.select([sys.stdin], [], [], 0.03)[0]:
+                    code = sys.stdin.read(1)
+                    return {
+                        "A": "UP",
+                        "B": "DOWN",
+                        "C": "RIGHT",
+                        "D": "LEFT",
+                        "Z": "SHIFT_TAB",
+                    }.get(code, "ESC")
+            return "ESC"
+        if ch in ("\r", "\n"):
+            return "ENTER"
+        if ch == "\t":
+            return "TAB"
+        if ch == "\x03":
+            return "CTRL_C"
+        return ch.lower()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def _sort_bucket_items(
+    items: list[tuple[str, BucketStats]], sort_key: str
+) -> list[tuple[str, BucketStats]]:
+    if sort_key == "tokens":
+        return sorted(items, key=lambda kv: kv[1].total_tokens, reverse=True)
+    if sort_key == "hit_asc":
+        return sorted(items, key=lambda kv: (kv[1].cache_hit_rate, -kv[1].calls))
+    if sort_key == "resets":
+        return sorted(items, key=lambda kv: kv[1].mid_session_reset_tokens, reverse=True)
+    if sort_key == "calls":
+        return sorted(items, key=lambda kv: kv[1].calls, reverse=True)
+    return sorted(items, key=lambda kv: kv[1].est_cost_total, reverse=True)
+
+
+def _sort_sessions(items: list[SessionInfo], sort_key: str) -> list[SessionInfo]:
+    if sort_key == "tokens":
+        return sorted(items, key=lambda s: s.stats.total_tokens, reverse=True)
+    if sort_key == "hit_asc":
+        return sorted(items, key=lambda s: (s.stats.cache_hit_rate, -s.stats.calls))
+    if sort_key == "resets":
+        return sorted(items, key=lambda s: s.stats.mid_session_reset_tokens, reverse=True)
+    if sort_key == "calls":
+        return sorted(items, key=lambda s: s.stats.calls, reverse=True)
+    return sorted(items, key=lambda s: s.stats.est_cost_total, reverse=True)
+
+
+def _clip_line(line: str, max_w: int) -> str:
+    """Clip a line (preserving ANSI) if its visible width exceeds max_w."""
+    if max_w <= 4 or len(strip_ansi(line)) <= max_w:
+        return line
+    out: list[str] = []
+    vis = 0
+    i = 0
+    n = len(line)
+    while i < n and vis < max_w - 1:
+        if line[i] == "\033":
+            m = ANSI_RE.match(line, i)
+            if m:
+                out.append(m.group(0))
+                i = m.end()
+                continue
+        out.append(line[i])
+        vis += 1
+        i += 1
+    out.append("…\033[0m")
+    return "".join(out)
+
+
+@dataclasses.dataclass
+class TuiState:
+    period_idx: int = 4  # Default: All time (index 4 in PERIOD_PRESETS)
+    source_idx: int = 0  # Default: All
+    tab_idx: int = 0  # 0=Overview, 1=Models, 2=Projects, 3=Daily, 4=Sessions
+    sort_idx: int = 0  # 0=Est. API
+    model_filter: str | None = None
+    project_filter: str | None = None
+    cursor: int = 0
+    show_quota: bool = False
+    live_quota: dict[str, Any] | None = None
+    status_msg: str = ""
+
+
+def render_tui_frame(
+    all_records: list[CallRecord],
+    state: TuiState,
+    term_w: int,
+    term_h: int,
+    c: Ansi,
+) -> tuple[str, list[str]]:
+    """Render one full TUI frame and return (frame_text, selectable_row_keys)."""
+    period_key, period_label, period_days = PERIOD_PRESETS[state.period_idx]
+    source_key, source_label = SOURCE_CYCLE[state.source_idx]
+    sort_key, sort_label = SORT_MODES[state.sort_idx]
+
+    since_dt = (
+        dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=period_days)
+        if period_days is not None
+        else None
+    )
+    view = aggregate_records(
+        all_records=all_records,
+        source_filter=source_key,
+        since_dt=since_dt,
+        model_filter=state.model_filter,
+        project_filter=state.project_filter,
+    )
+
+    lines: list[str] = []
+    box_w = min(max(76, term_w - 2), 112)
+
+    # 1. Header box
+    title = "◆ ANTIGRAVITY TOKEN ANALYTICS  (Interactive TUI)"
+    badge = f"[{period_label} | {source_label}]"
+    pad = max(1, box_w - 4 - len(title) - len(badge))
+    lines.append(c.cyan("╭" + "─" * (box_w - 2) + "╮"))
+    lines.append(c.cyan("│ ") + c.bold(title) + " " * pad + c.dim(badge) + c.cyan(" │"))
+    lines.append(c.cyan("╰" + "─" * (box_w - 2) + "╯"))
+
+    # 2. Period pills + active filters
+    pills: list[str] = []
+    for idx, (_, plabel, _) in enumerate(PERIOD_PRESETS):
+        short = plabel.split(" ")[0]
+        tag = f"[{idx + 1}] {short}"
+        pills.append(c.bg_cyan(f" {tag} ") if idx == state.period_idx else c.dim(tag))
+    filter_bits = [f"Source: {c.bold(source_label)}"]
+    if state.model_filter:
+        filter_bits.append(f"Model: {c.bold_cyan(state.model_filter)}")
+    if state.project_filter:
+        filter_bits.append(f"Project: {c.bold_cyan(state.project_filter)}")
+    lines.append("  " + "  ".join(pills) + "   " + c.dim("│") + "   " + "  ".join(filter_bits))
+
+    # 3. Tab bar
+    tabs: list[str] = []
+    for idx, tname in enumerate(TUI_TABS):
+        if idx == state.tab_idx:
+            tabs.append(c.bg_cyan(f" {tname} "))
+        else:
+            tabs.append(c.dim(f" {tname} "))
+    lines.append("  " + " ".join(tabs) + "   " + c.dim(f"(Sort: {sort_label})"))
+    lines.append(c.dim("  " + "─" * (box_w - 4)))
+
+    # 4. Tab body
+    selectable_keys: list[str] = []
+    body_budget = max(8, term_h - len(lines) - 4)
+
+    if state.tab_idx == 0:
+        # OVERVIEW TAB
+        lines.extend(render_token_summary_block(view, c))
+        if view.overall.calls > 0:
+            lines.append("")
+            # Compact source breakdown
+            source_names = {"app": "Antigravity App", "agy": "agy CLI"}
+            lines.append(c.bold("  BY SOURCE"))
+            lines.append(
+                c.dim(
+                    f"  {'Source':<18} {'Sess':>5} {'Calls':>6} {'Input New':>10} "
+                    f"{'Cache Rd':>10} {'Cold/CW':>10} {'Out+Thk':>9} {'Hit%':>6} {'Est. API':>9}"
+                )
+            )
+            for skey in ("app", "agy"):
+                st = view.by_source.get(skey)
+                if not st or st.calls == 0:
+                    continue
+                cw_val = st.cache_write_tokens if st.cache_write_tokens > 0 else st.cold_fill_tokens
+                cw_tag = fmt_compact(cw_val) + ("" if st.cache_write_tokens > 0 else "*")
+                _, rc = hit_rate_rating(st.cache_hit_rate)
+                lines.append(
+                    f"  {source_names[skey]:<18} {len(st.sessions):>5,} {st.calls:>6,} "
+                    f"{fmt_compact(st.input_tokens):>10} {fmt_compact(st.cache_read_tokens):>10} "
+                    f"{cw_tag:>10} {fmt_compact(st.output_tokens):>9} "
+                    f"{getattr(c, rc)(f'{st.cache_hit_rate:5.1f}%')} {fmt_usd(st.est_cost_total):>9}"
+                )
+            lines.append("")
+            if view.insights:
+                lines.append(c.bold("  CACHE & QUOTA BURN INSIGHTS"))
+                for item in view.insights[:5]:
+                    sev = item["severity"]
+                    badge_s = (
+                        c.bold_red("[HIGH]")
+                        if sev == "HIGH"
+                        else c.yellow("[WARN]")
+                        if sev == "WARN"
+                        else c.cyan("[INFO]")
+                    )
+                    lines.append(f"  {badge_s} {item['message']}")
+        if state.show_quota and state.live_quota and state.live_quota.get("groups"):
+            lines.append("")
+            lines.append(c.bold("  LIVE QUOTA (agy usage)"))
+            for grp in state.live_quota["groups"]:
+                gname = grp.get("name", "Unknown")
+                for b in grp.get("buckets", []):
+                    rem = float(b.get("remaining_fraction", 0.0)) * 100.0
+                    bname = b.get("name", b.get("window", ""))
+                    reset = b.get("reset_time", "")
+                    reset_str = f"  resets {reset}" if reset else ""
+                    lines.append(
+                        f"  {gname:<24} {bname:<26} {render_bar(rem, 16, c)} {rem:5.1f}%{c.dim(reset_str)}"
+                    )
+
+    elif state.tab_idx == 1:
+        # MODELS TAB (interactive selection -> Enter filters to model)
+        sorted_models = _sort_bucket_items(list(view.by_model.items()), sort_key)
+        selectable_keys = [m for m, _ in sorted_models]
+        if selectable_keys:
+            state.cursor = max(0, min(state.cursor, len(selectable_keys) - 1))
+        else:
+            state.cursor = 0
+        lines.append(
+            c.bold("  MODELS ")
+            + c.dim("(↑/↓ select, Enter filter to model, o sort, c clear filter)")
+        )
+        lines.append(
+            c.dim(
+                f"    {'Model':<30} {'Calls':>6} {'Input New':>10} {'Cache Rd':>10} "
+                f"{'Cold/CW':>10} {'Out+Thk':>9} {'Hit%':>6} {'Est. API':>9}"
+            )
+        )
+        lines.append(c.dim("  " + "─" * 98))
+        max_rows = max(4, body_budget - 4)
+        start = max(0, state.cursor - max_rows + 1)
+        for idx in range(start, min(len(sorted_models), start + max_rows)):
+            model, st = sorted_models[idx]
+            m_disp = model if len(model) <= 30 else model[:27] + "..."
+            cw_val = st.cache_write_tokens if st.cache_write_tokens > 0 else st.cold_fill_tokens
+            cw_tag = fmt_compact(cw_val) + ("" if st.cache_write_tokens > 0 else "*")
+            _, rc = hit_rate_rating(st.cache_hit_rate)
+            hit_s = getattr(c, rc)(f"{st.cache_hit_rate:5.1f}%")
+            prefix = c.bold_cyan("▸ ") if idx == state.cursor else "  "
+            row = (
+                f"  {prefix}{m_disp:<30} {st.calls:>6,} {fmt_compact(st.input_tokens):>10} "
+                f"{fmt_compact(st.cache_read_tokens):>10} {cw_tag:>10} "
+                f"{fmt_compact(st.output_tokens):>9} {hit_s} {fmt_usd(st.est_cost_total):>9}"
+            )
+            lines.append(c.reverse(strip_ansi(row)) if idx == state.cursor else row)
+        if not sorted_models:
+            lines.append("  No models matched the current filters.")
+
+    elif state.tab_idx == 2:
+        # PROJECTS TAB (interactive selection -> Enter filters to project)
+        sorted_projs = _sort_bucket_items(list(view.by_project.items()), sort_key)
+        selectable_keys = [p for p, _ in sorted_projs]
+        if selectable_keys:
+            state.cursor = max(0, min(state.cursor, len(selectable_keys) - 1))
+        else:
+            state.cursor = 0
+        lines.append(
+            c.bold("  PROJECTS ")
+            + c.dim("(↑/↓ select, Enter filter to project, o sort, c clear filter)")
+        )
+        lines.append(
+            c.dim(
+                f"    {'Project':<26} {'Sess':>5} {'Calls':>6} {'Input New':>10} "
+                f"{'Cache Rd':>10} {'Cold/CW':>10} {'Out+Thk':>9} {'Hit%':>6} {'Est. API':>9}"
+            )
+        )
+        lines.append(c.dim("  " + "─" * 100))
+        max_rows = max(4, body_budget - 4)
+        start = max(0, state.cursor - max_rows + 1)
+        for idx in range(start, min(len(sorted_projs), start + max_rows)):
+            proj, st = sorted_projs[idx]
+            p_disp = proj if len(proj) <= 26 else proj[:23] + "..."
+            cw_val = st.cache_write_tokens if st.cache_write_tokens > 0 else st.cold_fill_tokens
+            cw_tag = fmt_compact(cw_val) + ("" if st.cache_write_tokens > 0 else "*")
+            _, rc = hit_rate_rating(st.cache_hit_rate)
+            hit_s = getattr(c, rc)(f"{st.cache_hit_rate:5.1f}%")
+            prefix = c.bold_cyan("▸ ") if idx == state.cursor else "  "
+            row = (
+                f"  {prefix}{p_disp:<26} {len(st.sessions):>5,} {st.calls:>6,} "
+                f"{fmt_compact(st.input_tokens):>10} {fmt_compact(st.cache_read_tokens):>10} "
+                f"{cw_tag:>10} {fmt_compact(st.output_tokens):>9} {hit_s} {fmt_usd(st.est_cost_total):>9}"
+            )
+            lines.append(c.reverse(strip_ansi(row)) if idx == state.cursor else row)
+        if not sorted_projs:
+            lines.append("  No projects matched the current filters.")
+
+    elif state.tab_idx == 3:
+        # DAILY TREND TAB
+        day_items = sorted(
+            [(d, st) for d, st in view.by_day.items() if d != "unknown"],
+            key=lambda kv: kv[0],
+            reverse=True,
+        )
+        max_rows = max(4, body_budget - 4)
+        shown = day_items[:max_rows]
+        max_tok = max((st.total_tokens for _, st in shown), default=1)
+        lines.append(c.bold("  DAILY TREND ") + c.dim("(most recent days first)"))
+        lines.append(
+            c.dim(
+                f"  {'Date':<12} {'Tokens':>9}  {'Volume':<22} {'Calls':>6} "
+                f"{'Cold/CW':>9} {'Hit%':>6} {'Est. API':>9}"
+            )
+        )
+        lines.append(c.dim("  " + "─" * 82))
+        for day_str, st in shown:
+            bar = render_volume_bar(st.total_tokens, max_tok, 22, c)
+            cw_val = st.cache_write_tokens if st.cache_write_tokens > 0 else st.cold_fill_tokens
+            _, rc = hit_rate_rating(st.cache_hit_rate)
+            lines.append(
+                f"  {day_str:<12} {fmt_compact(st.total_tokens):>9}  {bar} "
+                f"{st.calls:>6,} {fmt_compact(cw_val):>9} "
+                f"{getattr(c, rc)(f'{st.cache_hit_rate:5.1f}%')} {fmt_usd(st.est_cost_total):>9}"
+            )
+        if not shown:
+            lines.append("  No daily data for the selected filters.")
+
+    elif state.tab_idx == 4:
+        # SESSIONS TAB
+        sorted_sess = _sort_sessions(list(view.by_session.values()), sort_key)
+        max_rows = max(4, body_budget - 4)
+        lines.append(
+            c.bold("  TOP SESSIONS ") + c.dim(f"(sorted by {sort_label}; press o to change sort)")
+        )
+        lines.append(
+            c.dim(
+                f"  {'Date':<10} {'Src':<4} {'Project':<16} {'Title':<24} "
+                f"{'Calls':>5} {'Tokens':>8} {'Hit%':>6} {'Est. API':>9}"
+            )
+        )
+        lines.append(c.dim("  " + "─" * 90))
+        for sinfo in sorted_sess[:max_rows]:
+            dstr = sinfo.last_ts.astimezone().strftime("%Y-%m-%d") if sinfo.last_ts else "unknown"
+            pdisp = sinfo.project if len(sinfo.project) <= 16 else sinfo.project[:13] + "..."
+            tdisp = sinfo.title if len(sinfo.title) <= 24 else sinfo.title[:21] + "..."
+            _, rc = hit_rate_rating(sinfo.stats.cache_hit_rate)
+            lines.append(
+                f"  {dstr:<10} {sinfo.source:<4} {pdisp:<16} {tdisp:<24} "
+                f"{sinfo.stats.calls:>5,} {fmt_compact(sinfo.stats.total_tokens):>8} "
+                f"{getattr(c, rc)(f'{sinfo.stats.cache_hit_rate:5.1f}%')} "
+                f"{fmt_usd(sinfo.stats.est_cost_total):>9}"
+            )
+        if not sorted_sess:
+            lines.append("  No sessions matched the current filters.")
+
+    # Trim body to terminal height leaving room for footer
+    max_body_lines = max(6, term_h - 3)
+    if len(lines) > max_body_lines:
+        lines = lines[:max_body_lines]
+
+    # 5. Footer hotkey bar
+    lines.append("")
+    if state.status_msg:
+        lines.append("  " + c.yellow(state.status_msg))
+    footer = (
+        "  [1-5]Period [Tab/←→]View [s]Src [m]Model [p]Proj [o]Sort [u]Quota [c]Clear [r]Reload [q]Quit"
+    )
+    lines.append(c.dim(footer))
+
+    clipped = [_clip_line(line, term_w) for line in lines]
+    return "\n".join(clipped), selectable_keys
+
+
+def run_tui(
+    gemini_dir: pathlib.Path,
+    initial_period_idx: int = 4,
+    initial_source_idx: int = 0,
+    initial_model: str | None = None,
+    initial_project: str | None = None,
+    initial_quota: bool = False,
+) -> int:
+    _enable_windows_vt()
+    c = Ansi(enabled=os.environ.get("NO_COLOR") is None)
+    all_records = load_all_records(gemini_dir)
+
+    state = TuiState(
+        period_idx=initial_period_idx,
+        source_idx=initial_source_idx,
+        model_filter=initial_model,
+        project_filter=initial_project,
+        show_quota=initial_quota,
+        live_quota=fetch_live_quota() if initial_quota else None,
+    )
+
+    all_models_sorted = sorted({r.model for r in all_records})
+    all_projects_sorted = sorted({r.project for r in all_records})
+
+    # Enter alternate screen & hide cursor
+    sys.stdout.write("\033[?1049h\033[?25l")
+    sys.stdout.flush()
+    try:
+        while True:
+            tsize = shutil.get_terminal_size((100, 32))
+            frame, selectable = render_tui_frame(all_records, state, tsize.columns, tsize.lines, c)
+            sys.stdout.write("\033[H" + frame + "\033[J")
+            sys.stdout.flush()
+            state.status_msg = ""
+
+            key = _read_key()
+            if key in ("q", "ESC", "CTRL_C"):
+                break
+            elif key in ("1", "2", "3", "4", "5"):
+                state.period_idx = int(key) - 1
+                state.cursor = 0
+            elif key in ("TAB", "RIGHT"):
+                state.tab_idx = (state.tab_idx + 1) % len(TUI_TABS)
+                state.cursor = 0
+            elif key in ("SHIFT_TAB", "LEFT"):
+                state.tab_idx = (state.tab_idx - 1) % len(TUI_TABS)
+                state.cursor = 0
+            elif key == "UP":
+                if selectable:
+                    state.cursor = (state.cursor - 1) % len(selectable)
+            elif key == "DOWN":
+                if selectable:
+                    state.cursor = (state.cursor + 1) % len(selectable)
+            elif key == "ENTER":
+                if state.tab_idx == 1 and selectable:
+                    chosen = selectable[state.cursor]
+                    state.model_filter = None if state.model_filter == chosen else chosen
+                    state.tab_idx = 0
+                elif state.tab_idx == 2 and selectable:
+                    chosen = selectable[state.cursor]
+                    state.project_filter = None if state.project_filter == chosen else chosen
+                    state.tab_idx = 0
+            elif key == "s":
+                state.source_idx = (state.source_idx + 1) % len(SOURCE_CYCLE)
+                state.cursor = 0
+            elif key == "o":
+                state.sort_idx = (state.sort_idx + 1) % len(SORT_MODES)
+                state.cursor = 0
+            elif key == "m":
+                if not all_models_sorted:
+                    continue
+                if state.model_filter is None:
+                    state.model_filter = all_models_sorted[0]
+                else:
+                    try:
+                        idx = all_models_sorted.index(state.model_filter)
+                        state.model_filter = (
+                            all_models_sorted[idx + 1] if idx + 1 < len(all_models_sorted) else None
+                        )
+                    except ValueError:
+                        state.model_filter = None
+                state.cursor = 0
+            elif key == "p":
+                if not all_projects_sorted:
+                    continue
+                if state.project_filter is None:
+                    state.project_filter = all_projects_sorted[0]
+                else:
+                    try:
+                        idx = all_projects_sorted.index(state.project_filter)
+                        state.project_filter = (
+                            all_projects_sorted[idx + 1]
+                            if idx + 1 < len(all_projects_sorted)
+                            else None
+                        )
+                    except ValueError:
+                        state.project_filter = None
+                state.cursor = 0
+            elif key == "c":
+                state.model_filter = None
+                state.project_filter = None
+                state.source_idx = 0
+                state.cursor = 0
+                state.status_msg = "Cleared model, project, and source filters."
+            elif key == "u":
+                if not state.show_quota or state.live_quota is None:
+                    state.status_msg = "Fetching live quota from agy usage..."
+                    sys.stdout.write("\033[H" + frame + "\033[J")
+                    sys.stdout.flush()
+                    state.live_quota = fetch_live_quota()
+                    state.show_quota = state.live_quota is not None
+                    if not state.show_quota:
+                        state.status_msg = "Live quota unavailable (`agy usage --json` failed)."
+                    else:
+                        state.tab_idx = 0
+                else:
+                    state.show_quota = False
+            elif key == "r":
+                all_records = load_all_records(gemini_dir)
+                all_models_sorted = sorted({r.model for r in all_records})
+                all_projects_sorted = sorted({r.project for r in all_records})
+                state.status_msg = f"Reloaded {len(all_records):,} LLM calls from disk."
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sys.stdout.write("\033[?25h\033[?1049l")
+        sys.stdout.flush()
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Analyze local Antigravity App and agy CLI token usage and cache efficiency."
+        description=(
+            "Analyze local Antigravity App and agy CLI token usage and cache efficiency. "
+            "Run with no arguments in a terminal for the interactive TUI, or pass flags "
+            "for non-interactive CLI/agent output."
+        )
     )
     time_grp = p.add_mutually_exclusive_group()
+    time_grp.add_argument(
+        "--period",
+        choices=("today", "weekly", "monthly", "yearly", "all"),
+        default=None,
+        help="Preset time window: today (24h), weekly (7d), monthly (30d), yearly (365d), or all.",
+    )
     time_grp.add_argument(
         "--days",
         type=int,
@@ -1025,13 +1732,25 @@ def build_parser() -> argparse.ArgumentParser:
     time_grp.add_argument(
         "--all",
         action="store_true",
-        help="Include all available local history (default if neither --days nor --since is set).",
+        help="Include all available local history (non-interactive summary).",
     )
     p.add_argument(
         "--source",
         choices=("all", "agy", "cli", "app"),
-        default="all",
-        help="Filter by source: 'agy' (or 'cli'), 'app' (Antigravity App), or 'all' (default).",
+        default=None,
+        help="Filter by source: 'agy' (or 'cli'), 'app' (Antigravity App), or 'all'.",
+    )
+    p.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Filter to models matching this substring (case-insensitive, e.g. 'neon').",
+    )
+    p.add_argument(
+        "--project",
+        type=str,
+        default=None,
+        help="Filter to projects matching this substring (case-insensitive).",
     )
     p.add_argument(
         "--quota",
@@ -1042,6 +1761,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="Emit machine-readable JSON instead of the terminal summary.",
+    )
+    mode_grp = p.add_mutually_exclusive_group()
+    mode_grp.add_argument(
+        "--tui",
+        "-i",
+        "--interactive",
+        dest="tui",
+        action="store_true",
+        help="Launch the interactive terminal UI (default when run with no flags in a TTY).",
+    )
+    mode_grp.add_argument(
+        "--no-tui",
+        action="store_true",
+        help="Force non-interactive stdout report even when run in a TTY with no flags.",
     )
     p.add_argument(
         "--data-dir",
@@ -1058,20 +1791,44 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    # Ensure UTF-8 stdout on Windows terminals
     if hasattr(sys.stdout, "reconfigure"):
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
 
-    args = build_parser().parse_args(argv)
-    source_norm = "agy" if args.source == "cli" else args.source
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = build_parser().parse_args(raw_argv)
+
+    source_norm = "all" if args.source is None else ("agy" if args.source == "cli" else args.source)
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+
+    # Launch interactive TUI when explicitly requested (--tui/-i), OR when a human
+    # invokes the script in an interactive TTY with no arguments at all.
+    wants_tui = args.tui or (len(raw_argv) == 0 and is_tty and not args.no_tui)
+    if wants_tui and not args.json and is_tty:
+        period_idx = 4
+        if args.period is not None:
+            period_idx = [k for k, _, _ in PERIOD_PRESETS].index(args.period)
+        source_idx = [k for k, _ in SOURCE_CYCLE].index(source_norm)
+        return run_tui(
+            gemini_dir=args.data_dir,
+            initial_period_idx=period_idx,
+            initial_source_idx=source_idx,
+            initial_model=args.model,
+            initial_project=args.project,
+            initial_quota=args.quota,
+        )
 
     now_utc = dt.datetime.now(dt.timezone.utc)
     since_dt: dt.datetime | None = None
     window_label = "All time"
-    if args.days is not None:
+    if args.period is not None:
+        plabel, pdays = PERIOD_DAYS_MAP[args.period]
+        window_label = plabel
+        if pdays is not None:
+            since_dt = now_utc - dt.timedelta(days=pdays)
+    elif args.days is not None:
         if args.days <= 0:
             print("Error: --days must be a positive integer.", file=sys.stderr)
             return 2
@@ -1080,41 +1837,50 @@ def main(argv: list[str] | None = None) -> int:
     elif args.since:
         parsed = parse_timestamp(args.since)
         if parsed is None:
-            print(f"Error: invalid --since date '{args.since}' (expected YYYY-MM-DD).", file=sys.stderr)
+            print(
+                f"Error: invalid --since date '{args.since}' (expected YYYY-MM-DD).",
+                file=sys.stderr,
+            )
             return 2
         since_dt = parsed
         window_label = f"Since {args.since}"
 
     source_labels = {"all": "App + agy", "app": "Antigravity App", "agy": "agy CLI"}
-    records, projects, transcript_count = collect_records(args.data_dir, source_norm, since_dt)
-
-    overall = BucketStats()
-    by_source: dict[str, BucketStats] = defaultdict(BucketStats)
-    by_model: dict[str, BucketStats] = defaultdict(BucketStats)
-
-    for rec in records:
-        overall.add(rec)
-        by_source[rec.source].add(rec)
-        by_model[rec.model].add(rec)
-
-    insights = build_burn_insights(overall, by_model)
+    all_records = load_all_records(args.data_dir)
+    view = aggregate_records(
+        all_records=all_records,
+        source_filter=source_norm,
+        since_dt=since_dt,
+        model_filter=args.model,
+        project_filter=args.project,
+    )
     live_quota = fetch_live_quota() if args.quota else None
 
     if args.json:
         payload: dict[str, Any] = {
             "window": window_label,
             "source_filter": source_norm,
+            "model_filter": args.model,
+            "project_filter": args.project,
             "data_dir": str(args.data_dir),
-            "projects": len(projects),
-            "transcripts": transcript_count,
-            "cache_write_logged_separately": overall.cache_write_tokens > 0,
-            "overall": overall.to_dict(),
-            "by_source": {k: v.to_dict() for k, v in sorted(by_source.items())},
+            "projects": view.project_count,
+            "transcripts": view.transcript_count,
+            "cache_write_logged_separately": view.overall.cache_write_tokens > 0,
+            "overall": view.overall.to_dict(),
+            "by_source": {k: v.to_dict() for k, v in sorted(view.by_source.items())},
             "by_model": {
                 k: v.to_dict()
-                for k, v in sorted(by_model.items(), key=lambda kv: kv[1].est_cost_total, reverse=True)
+                for k, v in sorted(
+                    view.by_model.items(), key=lambda kv: kv[1].est_cost_total, reverse=True
+                )
             },
-            "insights": insights,
+            "by_project": {
+                k: v.to_dict()
+                for k, v in sorted(
+                    view.by_project.items(), key=lambda kv: kv[1].est_cost_total, reverse=True
+                )
+            },
+            "insights": view.insights,
         }
         if args.quota:
             payload["live_quota"] = live_quota
@@ -1126,17 +1892,16 @@ def main(argv: list[str] | None = None) -> int:
         and os.environ.get("NO_COLOR") is None
         and sys.stdout.isatty()
     )
+    if use_color:
+        _enable_windows_vt()
     c = Ansi(enabled=use_color)
     print(
         render_report(
-            overall=overall,
-            by_source=by_source,
-            by_model=by_model,
-            project_count=len(projects),
-            transcript_count=transcript_count,
+            view=view,
             window_label=window_label,
             source_label=source_labels[source_norm],
-            insights=insights,
+            model_filter=args.model,
+            project_filter=args.project,
             live_quota=live_quota,
             c=c,
         )

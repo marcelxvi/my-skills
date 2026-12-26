@@ -1,6 +1,7 @@
 # Shared agent skills
 
-[Nano Hunyuan 3D assets](skills/nano-hunyuan-3d-assets/SKILL.md) contains the Colab reconstruction and Blender finishing workflow for plush characters and organic 3D assets.
+- [Nano Hunyuan 3D assets](skills/nano-hunyuan-3d-assets/SKILL.md) contains the Colab reconstruction and Blender finishing workflow for plush characters and organic 3D assets.
+- [Antigravity Usage](skills/antigravity-usage/SKILL.md) analyzes local Antigravity App and `agy` CLI token usage, cache hit rates (separating cache reads from cache writes/cold fills), per-model/per-source breakdowns, and optional live quota status via `scripts/analyze_usage.py`.
 
 Use the same checkout for both agents. On Windows, create a directory junction named `nano-hunyuan-3d-assets` in each of `~/.codex/skills` and `~/.gemini/config/skills`, with both junctions targeting this checkout's `skills/nano-hunyuan-3d-assets` folder. Back up any existing independent copies before switching. Reload the agent sessions to refresh discovery.
 

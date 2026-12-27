@@ -74,18 +74,36 @@ def colab(*args, capture=False, check=True, timeout=None, env=None):
     return result
 
 
+def _list_server_endpoints():
+    result = colab("sessions", check=False, capture=True, timeout=30)
+    endpoints = set()
+    output = f"{result.stdout or ''}\n{result.stderr or ''}"
+    for line in output.splitlines():
+        m = re.match(r"^\s*\[[^\]]+\]\s+(\S+)\s+\|", line)
+        if m:
+            endpoints.add(m.group(1))
+    return endpoints
+
+
 def try_allocate(session, gpu):
-    env = dict(os.environ, COLAB_CLI_ASSIGN_RETRIES="0")
+    env = dict(os.environ)
+    env.setdefault("COLAB_CLI_ASSIGN_RETRIES", "2")
+    env.setdefault("COLAB_CLI_RETRY_BACKOFF", "5")
+    env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "75")
     options = ["--high-mem"] if gpu == "T4" else []
+    before_endpoints = _list_server_endpoints()
     try:
         result = colab("new", "-s", session, "--gpu", gpu, *options,
-                       check=False, capture=True, env=env, timeout=100)
+                       check=False, capture=True, env=env, timeout=300)
     except subprocess.TimeoutExpired:
-        print(f"{gpu} allocation did not finish in 100 seconds.")
+        print(f"{gpu} allocation did not finish in 300 seconds.")
+        for ep in sorted(_list_server_endpoints() - before_endpoints):
+            colab("stop", "-s", ep, check=False, timeout=30)
         return False
     if result.returncode == 0:
         return True
-    if re.search(r"HTTP (502|503|504)\b", result.stdout + result.stderr):
+    combined = f"{result.stdout or ''}\n{result.stderr or ''}"
+    if re.search(r"HTTP (502|503|504)\b|timed out", combined, re.IGNORECASE):
         return False
     raise RuntimeError(f"{gpu} allocation failed. See CLI output above.")
 
